@@ -1,5 +1,5 @@
 name: vens-action
-description: Prioritize vulnerabilities by real risk, not just CVSS
+description: Rate the CVEs Trivy or Grype finds by the context you declare, with OWASP Risk Rating, and gate your build on the result
 author: fahedouch
 branding:
   icon: shield
@@ -7,10 +7,10 @@ branding:
 
 inputs:
   version:
-    description: "vens release tag to install (e.g. v0.3.2). Ignored when bin-path is set."
+    description: "vens release tag to install (e.g. v0.7.0). Ignored when bin-path is set."
     default: ""
   bin-path:
-    description: "Path to a pre-installed vens binary. Skips download. Use for air-gapped runners and custom builds."
+    description: "Path to a pre-installed vens binary, named vens (vens.exe on Windows, where .exe may be left out). Skips download. Use for air-gapped runners and custom builds."
     default: ""
   config-file:
     description: "Path to config.yaml describing project context"
@@ -55,7 +55,7 @@ inputs:
     description: "Output path for the enriched report (when enrich=true)"
     default: ${{ runner.temp }}/vens-enriched.json
   fail-on-severity:
-    description: "Gate the build: fail the step when the VEX contains at least one CVE scored at or above this OWASP level (critical | high | medium | low | info). Leave empty to never fail."
+    description: "Gate the build: fail the step when the VEX contains at least one CVE scored at or above this OWASP level (critical | high | medium | low | info; info fails on any rated CVE). A CVE without an OWASP rating, or with a severity outside these five, fails it too. Leave empty to never fail."
     default: ""
 
 outputs:
@@ -75,24 +75,39 @@ outputs:
     description: "SBOM serial number that was used"
     value: ${{ inputs.sbom-serial-number }}
   count-critical:
-    description: "Number of CVEs the VEX rated CRITICAL by OWASP (score >= 60)"
+    description: "Number of CVEs whose OWASP severity is critical"
     value: ${{ steps.run.outputs.count-critical }}
   count-high:
-    description: "Number of CVEs the VEX rated HIGH (score >= 40)"
+    description: "Number of CVEs whose OWASP severity is high"
     value: ${{ steps.run.outputs.count-high }}
   count-medium:
-    description: "Number of CVEs the VEX rated MEDIUM (score >= 20)"
+    description: "Number of CVEs whose OWASP severity is medium"
     value: ${{ steps.run.outputs.count-medium }}
   count-low:
-    description: "Number of CVEs the VEX rated LOW (score >= 5)"
+    description: "Number of CVEs whose OWASP severity is low"
     value: ${{ steps.run.outputs.count-low }}
   count-info:
-    description: "Number of CVEs the VEX rated INFO (score < 5)"
+    description: "Number of CVEs whose OWASP severity is info"
     value: ${{ steps.run.outputs.count-info }}
 
 runs:
   using: composite
   steps:
+    - name: Check inputs
+      shell: bash
+      env:
+        INPUT_FAIL_ON_SEVERITY: ${{ inputs.fail-on-severity }}
+      run: |
+        set -euo pipefail
+
+        case "${INPUT_FAIL_ON_SEVERITY}" in
+          ""|critical|high|medium|low|info) ;;
+          *)
+            echo "::error::fail-on-severity must be one of: critical, high, medium, low, info (got: $(printf '%s' "${INPUT_FAIL_ON_SEVERITY}" | tr '\n\r' '  '))"
+            exit 1
+            ;;
+        esac
+
     - name: Install vens
       shell: bash
       env:
@@ -104,11 +119,23 @@ runs:
         _safe() { printf '%s' "${1-}" | tr '\n\r' '  '; }
 
         if [ -n "${BIN_PATH}" ]; then
+          # A Windows bin-path may use backslashes, which dirname does not split on, or leave out .exe.
+          if [ "${RUNNER_OS}" = Windows ]; then
+            BIN_PATH=$(cygpath -u "${BIN_PATH}")
+            if [ "${BIN_PATH%.exe}" = "${BIN_PATH}" ] && [ -f "${BIN_PATH}.exe" ]; then
+              BIN_PATH="${BIN_PATH}.exe"
+            fi
+          fi
           if [ ! -x "${BIN_PATH}" ]; then
             echo "::error::bin-path is not an executable: $(_safe "${BIN_PATH}")"
             exit 1
           fi
-          bin_dir=$(cd "$(dirname "${BIN_PATH}")" && pwd)
+          # GITHUB_PATH takes a Windows path on Windows; Git Bash's plain pwd gives /d/...
+          if [ "${RUNNER_OS}" = Windows ]; then
+            bin_dir=$(cd "$(dirname "${BIN_PATH}")" && pwd -W)
+          else
+            bin_dir=$(cd "$(dirname "${BIN_PATH}")" && pwd)
+          fi
           echo "${bin_dir}" >> "${GITHUB_PATH}"
           "${BIN_PATH}" --version
           exit 0
@@ -119,10 +146,12 @@ runs:
           exit 1
         fi
 
+        exe=vens
         case "${RUNNER_OS}" in
-          Linux)  os=linux ;;
-          macOS)  os=darwin ;;
-          *) echo "::error::unsupported runner OS: ${RUNNER_OS} (Linux or macOS only)"; exit 1 ;;
+          Linux)   os=linux ;;
+          macOS)   os=darwin ;;
+          Windows) os=windows; exe=vens.exe ;;
+          *) echo "::error::unsupported runner OS: ${RUNNER_OS} (Linux, macOS or Windows)"; exit 1 ;;
         esac
         case "${RUNNER_ARCH}" in
           X64)   arch=amd64 ;;
@@ -130,7 +159,9 @@ runs:
           *) echo "::error::unsupported runner arch: ${RUNNER_ARCH}"; exit 1 ;;
         esac
 
-        if ! printf '%s' "${VERSION}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'; then
+        # A bash match tests the whole value; grep tested each line, so a newline could slip through.
+        semver='^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'
+        if ! [[ ${VERSION} =~ ${semver} ]]; then
           echo "::error::version must be a semver tag like v0.1.0 (got: $(_safe "${VERSION}"))"
           exit 1
         fi
@@ -142,15 +173,26 @@ runs:
         tarball="vens-${VERSION}-${os}-${arch}.tar.gz"
         base="https://github.com/venslabs/vens/releases/download/${VERSION}"
 
-        curl -fsSL --proto '=https' --tlsv1.2 -o "${tarball}" "${base}/${tarball}"
+        if ! curl -fsSL --proto '=https' --tlsv1.2 -o "${tarball}" "${base}/${tarball}"; then
+          echo "::error::could not download $(_safe "${tarball}") from $(_safe "${base}")"
+          if [ "${os}" = windows ]; then
+            echo "::error::vens publishes Windows archives from v0.6.0 on"
+          fi
+          exit 1
+        fi
         curl -fsSL --proto '=https' --tlsv1.2 -o SHA256SUMS "${base}/SHA256SUMS"
-        grep -F "  ${tarball}" SHA256SUMS | shasum -a 256 -c -
+        # Git Bash on Windows has sha256sum but not always shasum; elsewhere keep shasum.
+        if [ "${os}" = windows ]; then
+          grep -F "  ${tarball}" SHA256SUMS | sha256sum -c -
+        else
+          grep -F "  ${tarball}" SHA256SUMS | shasum -a 256 -c -
+        fi
 
         tar -xzf "${tarball}"
-        chmod +x ./vens
+        chmod +x "./${exe}"
         rm -f "${tarball}" SHA256SUMS
         echo "${dir}" >> "${GITHUB_PATH}"
-        ./vens --version
+        "./${exe}" --version
 
     - name: Run vens
       id: run
@@ -177,6 +219,8 @@ runs:
         _safe() { printf '%s' "${1-}" | tr '\n\r' '  '; }
 
         command -v jq >/dev/null 2>&1 || { echo "::error::jq is required on the runner but was not found on PATH"; exit 1; }
+        # jq.exe on Windows ends lines with CRLF, and bash would keep the CR in every value it reads.
+        jq() { command jq "$@" | tr -d '\r'; }
 
         if [ -n "${INPUT_LLM_API_KEY}" ]; then
           echo "::add-mask::$(printf '%s' "${INPUT_LLM_API_KEY}" | tr -d '\n\r')"
@@ -246,14 +290,19 @@ runs:
         fi
 
         if ! counts=$(jq -e '
-          [.vulnerabilities[]?.ratings[]? | select(.method == "OWASP") | .severity]
-          | { critical: map(select(. == "critical")) | length,
-              high:     map(select(. == "high"))     | length,
-              medium:   map(select(. == "medium"))   | length,
-              low:      map(select(. == "low"))      | length,
-              info:     map(select(. == "info"))     | length }
+          [.vulnerabilities[]?] as $vulns
+          | [$vulns[] | .ratings[]? | select(.method == "OWASP") | (.severity // "(none)" | tostring | ascii_downcase | if . == "" then "(empty)" else . end)] as $sev
+          | { vulns:    ($vulns | length),
+              unrated:  ([$vulns[] | select(any(.ratings[]?; .method == "OWASP") | not)] | length),
+              total:    ($sev | length),
+              critical: ($sev | map(select(. == "critical")) | length),
+              high:     ($sev | map(select(. == "high"))     | length),
+              medium:   ($sev | map(select(. == "medium"))   | length),
+              low:      ($sev | map(select(. == "low"))      | length),
+              info:     ($sev | map(select(. == "info"))     | length),
+              unknown:  ($sev | map(select(. != "critical" and . != "high" and . != "medium" and . != "low" and . != "info")) | unique | join(", ")) }
         ' "${INPUT_OUTPUT_VEX}" 2>&1); then
-          echo "::error::failed to parse OWASP ratings from ${INPUT_OUTPUT_VEX} — vens may have produced a malformed VEX"
+          echo "::error::failed to parse OWASP ratings from $(_safe "${INPUT_OUTPUT_VEX}") — vens may have produced a malformed VEX"
           exit 1
         fi
         crit=$(jq -r .critical <<<"${counts}")
@@ -261,7 +310,11 @@ runs:
         med=$(jq  -r .medium   <<<"${counts}")
         low=$(jq  -r .low      <<<"${counts}")
         info=$(jq -r .info     <<<"${counts}")
-        total=$(( crit + high + med + low + info ))
+        total=$(jq -r .total   <<<"${counts}")
+        vulns=$(jq -r .vulns   <<<"${counts}")
+        unrated=$(jq -r .unrated <<<"${counts}")
+        unknown_list=$(jq -r .unknown <<<"${counts}")
+        unknown=$(( total - crit - high - med - low - info ))
         {
           echo "count-critical=${crit}"
           echo "count-high=${high}"
@@ -270,22 +323,39 @@ runs:
           echo "count-info=${info}"
         } >> "${GITHUB_OUTPUT}"
         echo "OWASP counts: critical=${crit} high=${high} medium=${med} low=${low} info=${info} (total=${total})"
+        if [ "${unknown}" -gt 0 ]; then
+          echo "::warning::${unknown} OWASP rating(s) with a severity this action does not know: $(_safe "${unknown_list}")"
+        fi
+        if [ "${unrated}" -gt 0 ]; then
+          echo "::warning::${unrated} vulnerability(ies) in the VEX have no OWASP rating"
+        fi
 
         if [ -n "${INPUT_FAIL_ON_SEVERITY}" ]; then
-          case "${INPUT_FAIL_ON_SEVERITY}" in
-            critical) over=${crit} ;;
-            high)     over=$(( crit + high )) ;;
-            medium)   over=$(( crit + high + med )) ;;
-            low)      over=$(( crit + high + med + low )) ;;
-            info)     over=${total} ;;
-            *) echo "::error::fail-on-severity must be one of: critical, high, medium, low, info (got: $(_safe "${INPUT_FAIL_ON_SEVERITY}"))"; exit 1 ;;
-          esac
-          if [ "${total}" -eq 0 ]; then
-            echo "::error::fail-on-severity is set but the VEX has no OWASP ratings — refusing to evaluate a silent gate. Check the vens run logs."
+          if [ "${vulns}" -eq 0 ]; then
+            # vens writes an empty VEX for a clean report; an empty VEX for a report with findings means nothing was scored.
+            if ! reported=$(jq -e '([(.Results? // [])[]? | (.Vulnerabilities? // [])[]?] | length) + ([(.matches? // [])[]?] | length)' "${INPUT_REPORT}" 2>&1); then
+              echo "::error::failed to count the vulnerabilities in $(_safe "${INPUT_REPORT}")"
+              exit 1
+            fi
+            if [ "${reported}" -gt 0 ]; then
+              echo "::error::the scan report has ${reported} vulnerability(ies) but the VEX has none — refusing to evaluate a silent gate. Check the vens run logs."
+              exit 1
+            fi
+            echo "fail-on-severity: the scan report has no vulnerabilities, nothing to gate"
+          elif [ "${unrated}" -gt 0 ] || [ "${unknown}" -gt 0 ]; then
+            echo "::error::fail-on-severity cannot place ${unrated} unrated vulnerability(ies) and ${unknown} rating(s) of unknown severity — failing instead of letting them through"
             exit 1
-          fi
-          if [ "${over}" -gt 0 ]; then
-            echo "::error::${over} vulnerability(ies) at or above severity '${INPUT_FAIL_ON_SEVERITY}'"
-            exit 1
+          else
+            case "${INPUT_FAIL_ON_SEVERITY}" in
+              critical) over=${crit} ;;
+              high)     over=$(( crit + high )) ;;
+              medium)   over=$(( crit + high + med )) ;;
+              low)      over=$(( crit + high + med + low )) ;;
+              info)     over=$(( crit + high + med + low + info )) ;;
+            esac
+            if [ "${over}" -gt 0 ]; then
+              echo "::error::${over} vulnerability(ies) at or above severity '${INPUT_FAIL_ON_SEVERITY}'"
+              exit 1
+            fi
           fi
         fi

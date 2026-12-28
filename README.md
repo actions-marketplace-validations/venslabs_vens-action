@@ -1,10 +1,14 @@
+<p align="center">
+  <img src=".github/logo.png" alt="vens" width="120">
+</p>
+
 # vens-action
 
-GitHub Action for [vens](https://github.com/venslabs/vens) — prioritize vulnerabilities by real risk, not just CVSS.
+GitHub Action for [vens](https://github.com/venslabs/vens): rate each CVE by the context you declare.
 
-Drop it into your pipeline after a Trivy or Grype scan. It re-scores every CVE in your project's context (exposure, data sensitivity, controls) and produces a CycloneDX VEX file plus severity counts you can use to fail the build.
+Add it after a Trivy or Grype scan. It re-rates the CVEs against the system you describe in `config.yaml` (exposure, data sensitivity, business criticality), with [OWASP Risk Rating](https://owasp.org/www-community/OWASP_Risk_Rating_Methodology), and writes the ratings to a [CycloneDX VEX](https://cyclonedx.org/capabilities/vex/) file. It also counts the CVEs per severity, and `fail-on-severity` can fail the build on them.
 
-> **v0.2.0.** Adds opt-in CDXA attestation: set `attest: "true"` to emit an evidence sidecar next to the VEX.
+> **v0.3.0.** Runs on Windows, and `fail-on-severity` now fails on a CVE it cannot place instead of letting it through. vens v0.7.0 reads a new `config.yaml` format: [migrate yours](https://venslabs.github.io/vens/reference/config-schema/#migrating) before you move `version` to it.
 
 ## Quick start
 
@@ -14,9 +18,9 @@ Drop it into your pipeline after a Trivy or Grype scan. It re-scores every CVE i
 
 - name: Prioritize with vens
   id: vens
-  uses: venslabs/vens-action@v0.2.0
+  uses: venslabs/vens-action@v0.3.0
   with:
-    version: v0.4.0
+    version: v0.7.0
     config-file: .vens/config.yaml
     input-report: report.json
     sbom-serial-number: ${{ vars.SBOM_SERIAL }}
@@ -42,9 +46,9 @@ This is the **serial number of the SBOM that your scanner report was produced fr
 
 | Name | Required | Default | Description |
 |---|---|---|---|
-| `version` | yes\* | — | vens release tag (e.g. `v0.4.0`). Ignored when `bin-path` is set. |
-| `bin-path` | yes\* | — | Path to a pre-installed vens binary. For air-gapped runners and custom builds. |
-| `config-file` | yes | — | Path to `config.yaml` describing project context. See [vens config reference](https://github.com/venslabs/vens#configuration). |
+| `version` | yes\* | — | vens release tag (e.g. `v0.7.0`). Ignored when `bin-path` is set. |
+| `bin-path` | yes\* | — | Path to a pre-installed vens binary, named `vens` (`vens.exe` on Windows, where `.exe` may be left out): the action puts its directory on `PATH` and calls `vens`. For air-gapped runners and custom builds. |
+| `config-file` | yes | — | Path to `config.yaml` describing project context. See the [config.yaml reference](https://venslabs.github.io/vens/reference/config-schema/). |
 | `input-report` | yes | — | Trivy or Grype JSON scan report. |
 | `input-format` | no | `auto` | `auto` \| `trivy` \| `grype`. |
 | `output-vex` | no | `$RUNNER_TEMP/vens-vex.cdx.json` | Output path for the CycloneDX VEX. |
@@ -57,7 +61,7 @@ This is the **serial number of the SBOM that your scanner report was produced fr
 | `llm-batch-size` | no | `10` | CVEs per LLM request. |
 | `enrich` | no | `false` | Also run `vens enrich` to emit an enriched Trivy report. |
 | `output-enriched-report` | no | `$RUNNER_TEMP/vens-enriched.json` | Output path for the enriched report. |
-| `fail-on-severity` | no | — | Fail the step when a CVE is rated at or above this OWASP level: `critical` \| `high` \| `medium` \| `low` \| `info`. |
+| `fail-on-severity` | no | — | Fail the step when a CVE is rated at or above this OWASP level: `critical` \| `high` \| `medium` \| `low` \| `info` (`info` = any rated CVE). See the gate note below. |
 | `attest` | no | `false` | Also emit a [CycloneDX Attestations (CDXA)](https://cyclonedx.org/capabilities/attestations/) sidecar next to the VEX, recording how each CVE was scored (model, seed, prompt/input/config hashes, raw LLM response). Evidence, not a cryptographic signature. |
 
 \* One of `version` or `bin-path` must be set.
@@ -78,7 +82,7 @@ This is the **serial number of the SBOM that your scanner report was produced fr
 Pre-install the vens binary and pass `bin-path` instead of `version`:
 
 ```yaml
-- uses: venslabs/vens-action@v0.2.0
+- uses: venslabs/vens-action@v0.3.0
   with:
     bin-path: /opt/bin/vens
     config-file: .vens/config.yaml
@@ -91,9 +95,10 @@ Pre-install the vens binary and pass `bin-path` instead of `version`:
 
 ## Notes
 
-- Linux (x64, arm64) and macOS (x64, arm64). Windows fails fast. `jq` must be on the runner (preinstalled on GitHub-hosted).
+- Linux, macOS and Windows (x64, arm64). Windows needs vens v0.6.0 or later, the first release with Windows archives; the action's steps run in Git Bash there. `jq` must be on the runner (Git Bash and `jq` are preinstalled on GitHub-hosted runners).
 - For every CVE, the action POSTs the CVE details + your `config-file` fields to the chosen LLM provider. Use `ollama` for self-hosted models, or `mock` in CI where you don't want to spend tokens.
 - Pin the action by commit SHA for reproducibility: `uses: venslabs/vens-action@<40-char-sha>`. Dependabot and Renovate both track SHA-pinned actions.
+- `fail-on-severity` is checked before vens runs, so a typo costs no LLM call. The gate fails on a CVE it cannot place (no OWASP rating, or a severity outside the five levels) instead of letting it through, and on an empty VEX when the scan report has findings. A scan report with no vulnerabilities passes.
 
 ## License
 
